@@ -29,8 +29,18 @@ export async function pilot(env,fetcher,report=()=>{},diagnose=()=>{}){
   require(app.status===401&&typeof app.json?.message==='string'&&/federated credential authentication failed/i.test(app.json.message),'untrusted workflow was not explicitly denied');report({mode,expectedDenial:true,appSelfRead:401,tokenMinted:false,productionWrite:false});return;
  }
  const owner=repo.split('/')[0],appId=Number(e.PILOT_APP_ID),installationId=Number(e.PILOT_INSTALLATION_ID),repoId=Number(e.PILOT_REPOSITORY_ID),ownerId=Number(e.PILOT_OWNER_ID);
- require(app.status===200&&app.json?.id===appId&&app.json.owner?.id===ownerId&&app.json.owner?.type==='Organization'&&app.json.client_id===client&&app.json.public===false&&scope(app.json.permissions),'unexpected App or App permissions');
- const inst=await request(api+'/repos/'+repo+'/installation'+query,jwt);diagnose({phase:'installation',status:safeStatus(inst.status)});require(inst.status===200&&inst.json?.id===installationId&&inst.json.app_id===appId&&inst.json.account?.id===ownerId&&inst.json.repository_selection==='selected'&&inst.json.suspended_at===null&&scope(inst.json.permissions),'unexpected App installation or permissions');
+ require(app.status===200,'App self authentication rejected');
+ require(app.json?.id===appId,'App ID mismatch');
+ require(app.json.owner?.id===ownerId&&app.json.owner?.type==='Organization','App owner mismatch');
+ require(app.json.client_id===client,'App client ID mismatch');
+ // GitHub's documented GET /app response can omit public. Only a private,
+ // organization-owned App can federate; the owner configuration is read back
+ // separately before this probe. An explicitly present non-false value fails.
+ const visibilityFieldPresent=Object.hasOwn(app.json,'public');
+ require(!visibilityFieldPresent||app.json.public===false,'App visibility mismatch');
+ require(!Object.hasOwn(app.json,'installations_count')||app.json.installations_count===1,'unexpected App installation count');
+ require(scope(app.json.permissions),'unexpected App or App permissions');
+ const inst=await request(api+'/repos/'+repo+'/installation'+query,jwt);diagnose({phase:'installation',status:safeStatus(inst.status)});require(inst.status===200,'App installation read rejected');require(inst.json?.id===installationId&&inst.json.app_id===appId,'App installation identity mismatch');require(inst.json.account?.id===ownerId,'App installation owner mismatch');require(inst.json.repository_selection==='selected'&&inst.json.suspended_at===null,'App installation selection or suspension mismatch');require(scope(inst.json.permissions),'unexpected App installation or permissions');
  let token=null,result=null;
  try {
   const mint=await request(api+`/app/installations/${installationId}/access_tokens`+query,jwt,'POST',{repository_ids:[repoId],permissions:{contents:'read'}});
@@ -39,7 +49,7 @@ export async function pilot(env,fetcher,report=()=>{},diagnose=()=>{}){
   require(token&&scope(mint.json.permissions)&&Number.isFinite(Date.parse(mint.json.expires_at))&&Date.parse(mint.json.expires_at)>Date.now()&&Date.parse(mint.json.expires_at)<=Date.now()+3660000,'read-only scoped installation token not issued');
   const list=await request(api+'/installation/repositories?per_page=100',token);diagnose({phase:'repo-list',status:safeStatus(list.status)});require(list.status===200&&list.json.total_count===1&&list.json.repositories?.length===1&&list.json.repositories[0].id===repoId&&list.json.repositories[0].full_name===repo&&list.json.repositories[0].private===false,'unexpected installation repo scope');
   const ref=await request(api+'/repos/'+repo+'/git/ref/heads/main',token);diagnose({phase:'read-main',status:safeStatus(ref.status)});require(ref.status===200&&ref.json.ref==='refs/heads/main'&&ref.json.object?.sha===e.GITHUB_SHA,'pilot main ref changed or unavailable');
-  result={mode,appSelfRead:200,installationRead:200,tokenMinted:true,contentsReadOnly:true,selectedRepoCount:1,exactMain:true,productionWrite:false};
+  result={mode,appSelfRead:200,installationRead:200,tokenMinted:true,contentsReadOnly:true,selectedRepoCount:1,exactMain:true,appVisibilityField:visibilityFieldPresent?'private':'omitted',productionWrite:false};
  }finally{if(token){const rev=await request(api+'/installation/token',token,'DELETE');token=null;diagnose({phase:'revoke',status:safeStatus(rev.status)});require(rev.status===204,'pilot token revocation not confirmed');}}
  require(result,'pilot verification incomplete');report({...result,tokenRevoked:true});
 }
